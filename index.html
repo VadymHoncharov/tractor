@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Симуляція: Оптимальний розворот трактора</title>
+    <!-- Підключаємо Tailwind CSS для красивого інтерфейсу -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Підключаємо Three.js для 3D графіки -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #87CEEB; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; display: flex; flex-direction: column; justify-content: space-between; padding: 20px; box-sizing: border-box; }
+        .ui-panel { pointer-events: auto; background: rgba(255, 255, 255, 0.95); backdrop-filter: blur(10px); border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.2); padding: 20px; }
+        button { transition: all 0.2s; }
+        button:hover { transform: translateY(-2px); }
+        button.active { ring: 2px; ring-offset: 2px; ring-blue-500; background-color: #2563eb; color: white; }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+
+    <div id="ui-layer">
+        <!-- Верхня панель: Керування -->
+        <div class="ui-panel max-w-md w-full">
+            <h1 class="text-2xl font-bold text-gray-800 mb-2">🚜 Оптимізація маршруту</h1>
+            <p class="text-sm text-gray-600 mb-4">Спостерігайте за різницею у траєкторіях та витраті пального на ділянці з 10 смуг (згідно з умовою задачі).</p>
+            
+            <div class="flex gap-2 mb-4">
+                <button id="btn-shuttle" class="flex-1 bg-gray-200 text-gray-800 font-semibold py-2 px-4 rounded shadow hover:bg-gray-300" onclick="setMode('shuttle')">
+                    🔄 Тактика: Човник
+                </button>
+                <button id="btn-zaginka" class="flex-1 bg-gray-200 text-gray-800 font-semibold py-2 px-4 rounded shadow hover:bg-gray-300" onclick="setMode('zaginka')">
+                    🚀 Тактика: Загінка
+                </button>
+            </div>
+            
+            <div class="flex items-center gap-4">
+                <button id="btn-play" class="bg-green-500 text-white font-bold w-12 h-12 rounded-full shadow hover:bg-green-600 flex items-center justify-center text-xl" onclick="togglePlay()">
+                    ▶
+                </button>
+                <div class="flex-1">
+                    <label class="text-xs font-bold text-gray-500 uppercase">Швидкість симуляції</label>
+                    <input type="range" id="speed-slider" min="1" max="10" value="4" class="w-full">
+                </div>
+            </div>
+        </div>
+
+        <!-- Нижня панель: Статистика -->
+        <div class="ui-panel max-w-md w-full self-end">
+            <h2 class="text-lg font-bold text-gray-800 border-b pb-2 mb-3">Статистика в реальному часі</h2>
+            
+            <div class="grid grid-cols-2 gap-4">
+                <div>
+                    <p class="text-xs text-gray-500 uppercase">Робочий хід (прямо)</p>
+                    <p class="text-xl font-bold text-green-600"><span id="stat-work">0</span> м</p>
+                </div>
+                <div>
+                    <p class="text-xs text-gray-500 uppercase">Холостий хід (розвороти)</p>
+                    <p class="text-xl font-bold text-red-500"><span id="stat-turn">0</span> м</p>
+                </div>
+                <div>
+                    <p class="text-xs text-gray-500 uppercase">Смуг оброблено</p>
+                    <p class="text-xl font-bold text-blue-600"><span id="stat-strips">0</span> / 10</p>
+                </div>
+                <div>
+                    <p class="text-xs text-gray-500 uppercase">Витрата пального (розвороти)</p>
+                    <p class="text-xl font-bold text-purple-600"><span id="stat-fuel">0.0</span> л</p>
+                    <p class="text-[10px] text-gray-400">0.5 л на 10 м холостого ходу</p>
+                </div>
+            </div>
+
+            <div id="conclusion-box" class="mt-4 p-3 bg-yellow-100 rounded border border-yellow-300 hidden">
+                <p class="text-sm text-yellow-900" id="conclusion-text"></p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- Глобальні змінні ---
+        let scene, camera, renderer, controls;
+        let tractor, field, pathLine;
+        let pathPoints = [];
+        let pathTypes = []; // Зберігає тип сегменту (робочий/холостий)
+        let pathDistances = []; // Логічна дистанція для кожного кроку (відв'язана від 3D)
+        let currentStep = 0;
+        let isPlaying = false;
+        let currentMode = 'shuttle'; // 'shuttle' або 'zaginka'
+        
+        // Параметри поля
+        const fieldWidth = 80;
+        const fieldLength = 100;
+        const numStrips = 10;
+        const stripWidth = fieldWidth / numStrips;
+        
+        // Для малювання обробленої землі
+        let soilCanvas, soilCtx, soilTexture, soilMaterial;
+
+        // Статистика
+        let stats = { workDist: 0, turnDist: 0, strips: 0 };
+        let finalTurnDistShuttle = 0;
+
+        window.onload = function () {
+            init3D();
+            setupSoilCanvas();
+            setMode('shuttle');
+            animate();
+        };
+
+        function init3D() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x87CEEB);
+            scene.fog = new THREE.Fog(0x87CEEB, 100, 300);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 1000);
+            camera.position.set(0, 100, 120);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.maxPolarAngle = Math.PI / 2 - 0.05;
+            controls.target.set(0, 0, 0);
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            dirLight.position.set(50, 100, 50);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 2048;
+            dirLight.shadow.mapSize.height = 2048;
+            scene.add(dirLight);
+
+            tractor = buildTractor();
+            scene.add(tractor);
+
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(5000 * 3), 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(5000 * 3), 3));
+            const colorMat = new THREE.LineBasicMaterial({ vertexColors: true, linewidth: 2 });
+            pathLine = new THREE.Line(geometry, colorMat);
+            pathLine.position.y = 0.5;
+            scene.add(pathLine);
+
+            window.addEventListener('resize', onWindowResize, false);
+        }
+
+        function setupSoilCanvas() {
+            soilCanvas = document.createElement('canvas');
+            soilCanvas.width = 1024;
+            soilCanvas.height = 1024;
+            soilCtx = soilCanvas.getContext('2d');
+            
+            soilCtx.fillStyle = '#bda55d'; 
+            soilCtx.fillRect(0, 0, 1024, 1024);
+
+            soilTexture = new THREE.CanvasTexture(soilCanvas);
+            soilMaterial = new THREE.MeshLambertMaterial({ map: soilTexture });
+            
+            const planeGeo = new THREE.PlaneGeometry(fieldWidth + 20, fieldLength + 40);
+            field = new THREE.Mesh(planeGeo, soilMaterial);
+            field.rotation.x = -Math.PI / 2;
+            field.receiveShadow = true;
+            scene.add(field);
+
+            const gridHelper = new THREE.GridHelper(fieldWidth, numStrips, 0xffffff, 0xffffff);
+            gridHelper.position.y = 0.1;
+            gridHelper.material.opacity = 0.2;
+            gridHelper.material.transparent = true;
+            gridHelper.scale.set(1, 1, fieldLength/fieldWidth);
+            scene.add(gridHelper);
+        }
+
+        function buildTractor() {
+            const group = new THREE.Group();
+            const bodyMat = new THREE.MeshLambertMaterial({ color: 0x4CAF50 });
+            const body = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 8), bodyMat);
+            body.position.y = 2.5; body.castShadow = true; group.add(body);
+
+            const cabinMat = new THREE.MeshLambertMaterial({ color: 0xdddddd });
+            const cabin = new THREE.Mesh(new THREE.BoxGeometry(3.5, 3.5, 4), cabinMat);
+            cabin.position.set(0, 5.5, -1); cabin.castShadow = true; group.add(cabin);
+
+            const wheelMat = new THREE.MeshLambertMaterial({ color: 0x222222 });
+            const wheelFrontGeo = new THREE.CylinderGeometry(1.5, 1.5, 1, 16).rotateZ(Math.PI / 2);
+            const wheelBackGeo = new THREE.CylinderGeometry(2.2, 2.2, 1.5, 16).rotateZ(Math.PI / 2);
+
+            [ [-2.5, 1.5, 3, wheelFrontGeo], [2.5, 1.5, 3, wheelFrontGeo], 
+              [-2.7, 2.2, -2.5, wheelBackGeo], [2.7, 2.2, -2.5, wheelBackGeo] ].forEach(w => {
+                const wheel = new THREE.Mesh(w[3], wheelMat);
+                wheel.position.set(w[0], w[1], w[2]); wheel.castShadow = true; group.add(wheel);
+            });
+
+            const cultMat = new THREE.MeshLambertMaterial({ color: 0x555555 });
+            const cult = new THREE.Mesh(new THREE.BoxGeometry(stripWidth, 0.5, 2), cultMat);
+            cult.position.set(0, 0.5, -6); cult.castShadow = true; group.add(cult);
+
+            return group;
+        }
+
+        function clearField() {
+            soilCtx.fillStyle = '#bda55d';
+            soilCtx.fillRect(0, 0, 1024, 1024);
+            soilTexture.needsUpdate = true;
+            
+            const positions = pathLine.geometry.attributes.position.array;
+            positions.fill(0);
+            pathLine.geometry.setDrawRange(0, 0);
+            
+            stats = { workDist: 0, turnDist: 0, strips: 0 };
+            updateUI();
+            document.getElementById('conclusion-box').classList.add('hidden');
+        }
+
+        function generateSequence(mode) {
+            if (mode === 'shuttle') return Array.from({length: 10}, (_, i) => i);
+            else return [0, 5, 1, 6, 2, 7, 3, 8, 4, 9];
+        }
+
+        function buildPathPoints(sequence) {
+            pathPoints = [];
+            pathTypes = [];
+            pathDistances = []; // Зберігаємо точну математичну відстань для кожного кроку
+            
+            const startZ = -fieldLength / 2;
+            const endZ = fieldLength / 2;
+            const offsetX = -(fieldWidth / 2) + (stripWidth / 2);
+
+            let currentZ = startZ;
+            let direction = 1;
+
+            for (let i = 0; i < sequence.length; i++) {
+                const stripIdx = sequence[i];
+                const currentX = offsetX + stripIdx * stripWidth;
+
+                // 1. Робочий хід
+                const pStart = new THREE.Vector3(currentX, 0, currentZ);
+                currentZ = direction === 1 ? endZ : startZ;
+                const pEnd = new THREE.Vector3(currentX, 0, currentZ);
+
+                const straightDist = pStart.distanceTo(pEnd);
+                const straightSteps = Math.floor(straightDist);
+                
+                for (let j = 0; j <= straightSteps; j++) {
+                    pathPoints.push(new THREE.Vector3().lerpVectors(pStart, pEnd, j / straightSteps));
+                    pathTypes.push('work');
+                    // Додаємо 1 метр за крок для прямої
+                    pathDistances.push(straightDist / straightSteps); 
+                }
+
+                // 2. Розворот
+                if (i < sequence.length - 1) {
+                    const nextIdx = sequence[i+1];
+                    const nextX = offsetX + nextIdx * stripWidth;
+                    
+                    let curveP0 = pEnd.clone();
+                    let curveP3 = new THREE.Vector3(nextX, 0, currentZ);
+                    let curveP1, curveP2;
+                    let logicalMathDist = 0;
+
+                    const diffIdx = Math.abs(nextIdx - stripIdx);
+
+                    if (diffIdx === 1) {
+                        // ЧОВНИК: Робимо величезну петлю візуально
+                        const forwardBulge = 35; // Трактор далеко виїжджає
+                        curveP1 = new THREE.Vector3(currentX, 0, currentZ + forwardBulge * direction);
+                        curveP2 = new THREE.Vector3(nextX, 0, currentZ + forwardBulge * direction);
+                        logicalMathDist = 40; // Жорстко за умовою задачі!
+                    } else {
+                        // ЗАГІНКА: Плавне візуальне півколо
+                        const radius = Math.abs(nextX - currentX) / 2;
+                        curveP1 = new THREE.Vector3(currentX, 0, currentZ + radius * 0.8 * direction);
+                        curveP2 = new THREE.Vector3(nextX, 0, currentZ + radius * 0.8 * direction);
+                        logicalMathDist = 20; // Жорстко за умовою задачі!
+                    }
+
+                    const curve = new THREE.CubicBezierCurve3(curveP0, curveP1, curveP2, curveP3);
+                    const curveSteps = Math.floor(curve.getLength());
+
+                    for (let j = 1; j <= curveSteps; j++) {
+                        pathPoints.push(curve.getPointAt(j / curveSteps));
+                        pathTypes.push('turn');
+                        // Розподіляємо математичну дистанцію (40 або 20) рівномірно між кадрами анімації
+                        pathDistances.push(logicalMathDist / curveSteps); 
+                    }
+
+                    direction *= -1;
+                }
+            }
+            
+            if(currentMode === 'shuttle' && finalTurnDistShuttle === 0) {
+                finalTurnDistShuttle = 9 * 40; // 9 розворотів по 40 метрів
+            }
+        }
+
+        function setMode(mode) {
+            currentMode = mode;
+            document.getElementById('btn-shuttle').classList.toggle('active', mode === 'shuttle');
+            document.getElementById('btn-shuttle').classList.toggle('bg-gray-200', mode !== 'shuttle');
+            document.getElementById('btn-zaginka').classList.toggle('active', mode === 'zaginka');
+            document.getElementById('btn-zaginka').classList.toggle('bg-gray-200', mode !== 'zaginka');
+            
+            isPlaying = false;
+            document.getElementById('btn-play').innerHTML = '▶';
+            document.getElementById('btn-play').classList.replace('bg-orange-500', 'bg-green-500');
+
+            clearField();
+            const sequence = generateSequence(mode);
+            buildPathPoints(sequence);
+            
+            currentStep = 0;
+            updateTractorPosition(0);
+        }
+
+        function togglePlay() {
+            isPlaying = !isPlaying;
+            const btn = document.getElementById('btn-play');
+            if (isPlaying) {
+                btn.innerHTML = '⏸';
+                btn.classList.replace('bg-green-500', 'bg-orange-500');
+                if (currentStep >= pathPoints.length - 1) {
+                    clearField();
+                    currentStep = 0;
+                }
+            } else {
+                btn.innerHTML = '▶';
+                btn.classList.replace('bg-orange-500', 'bg-green-500');
+            }
+        }
+
+        function updateUI() {
+            document.getElementById('stat-work').innerText = Math.floor(stats.workDist);
+            document.getElementById('stat-turn').innerText = Math.floor(stats.turnDist);
+            document.getElementById('stat-strips').innerText = stats.strips;
+            
+            const fuel = (stats.turnDist / 10) * 0.5;
+            document.getElementById('stat-fuel').innerText = fuel.toFixed(1);
+        }
+
+        function showConclusion() {
+            const box = document.getElementById('conclusion-box');
+            const text = document.getElementById('conclusion-text');
+            box.classList.remove('hidden');
+            
+            if (currentMode === 'shuttle') {
+                text.innerHTML = `<b>Висновок:</b> Для обробки 10 смуг "Човником" потрібно 9 розворотів по 40м.<br>Загальний холостий хід: <b>360 м</b>. Витрата пального: <b>18 л</b>.`;
+            } else {
+                text.innerHTML = `<b>Висновок:</b> У "Загінці" 9 плавних розворотів по 20м.<br>Загальний холостий хід: <b>180 м</b>. Витрата: <b>9 л</b>.<br>✅ <b>Економія на 10 смугах: 9 літрів!</b>`;
+            }
+        }
+
+        function updateTractorPosition(step) {
+            if (pathPoints.length === 0) return;
+            const pos = pathPoints[step];
+            tractor.position.copy(pos);
+            if (step < pathPoints.length - 1) {
+                const nextPos = pathPoints[step + 1];
+                if (pos.distanceTo(nextPos) > 0.001) tractor.lookAt(nextPos);
+            }
+        }
+
+        function paintSoil(pos, type) {
+            const mapX = (pos.x + (fieldWidth/2 + 10)) / (fieldWidth + 20) * 1024;
+            const mapY = (pos.z + (fieldLength/2 + 20)) / (fieldLength + 40) * 1024;
+            if (type === 'work') {
+                soilCtx.beginPath();
+                soilCtx.arc(mapX, mapY, (stripWidth/2) * (1024/(fieldWidth+20)) * 0.9, 0, 2 * Math.PI);
+                soilCtx.fillStyle = '#4a371c';
+                soilCtx.fill();
+                soilTexture.needsUpdate = true;
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (isPlaying && currentStep < pathPoints.length - 1) {
+                const speed = parseInt(document.getElementById('speed-slider').value);
+                
+                for (let i = 0; i < speed && currentStep < pathPoints.length - 1; i++) {
+                    currentStep++;
+                    
+                    const pos = pathPoints[currentStep];
+                    const type = pathTypes[currentStep];
+                    
+                    updateTractorPosition(currentStep);
+                    paintSoil(pos, type);
+
+                    const positions = pathLine.geometry.attributes.position.array;
+                    const colors = pathLine.geometry.attributes.color.array;
+                    
+                    positions[currentStep * 3] = pos.x;
+                    positions[currentStep * 3 + 1] = pos.y + 0.5;
+                    positions[currentStep * 3 + 2] = pos.z;
+
+                    const color = new THREE.Color(type === 'work' ? 0x00ff00 : 0xff3300);
+                    colors[currentStep * 3] = color.r;
+                    colors[currentStep * 3 + 1] = color.g;
+                    colors[currentStep * 3 + 2] = color.b;
+
+                    pathLine.geometry.setDrawRange(0, currentStep + 1);
+                    pathLine.geometry.attributes.position.needsUpdate = true;
+                    pathLine.geometry.attributes.color.needsUpdate = true;
+
+                    // ОНОВЛЕНА ЛОГІКА: Додаємо точну математичну відстань замість кадрів
+                    if (type === 'work') {
+                        stats.workDist += pathDistances[currentStep];
+                        if (currentStep % Math.floor(fieldLength) === 0) {
+                            stats.strips = Math.min(10, stats.strips + 1);
+                        }
+                    } else {
+                        stats.turnDist += pathDistances[currentStep];
+                    }
+                }
+                
+                updateUI();
+
+                if (currentStep >= pathPoints.length - 1) {
+                    isPlaying = false;
+                    document.getElementById('btn-play').innerHTML = '🔄';
+                    document.getElementById('btn-play').classList.replace('bg-orange-500', 'bg-blue-500');
+                    stats.strips = 10;
+                    stats.turnDist = Math.round(stats.turnDist); // Прибираємо можливі похибки дробів
+                    updateUI();
+                    showConclusion();
+                }
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
